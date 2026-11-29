@@ -126,7 +126,8 @@ RUN apk add --no-cache \
     # Git tools for repository backup feature
     git \
     jq \
-    py3-yaml
+    py3-yaml \
+    rclone
 
 # AWS CLI for IAM database authentication (RDS/Aurora token generation)
 RUN pip3 install --no-cache-dir --break-system-packages awscli
