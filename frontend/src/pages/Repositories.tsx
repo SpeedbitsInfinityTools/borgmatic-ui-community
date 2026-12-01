@@ -522,6 +522,14 @@ const Repositories: React.FC = () => {
                   </div>
 
                   {/* Lock Status */}
+                  {!!repository.in_use_by?.length && (
+                    <div className="hidden md:block mr-4">
+                      <span className="text-xs px-2 py-1 bg-blue-100 text-blue-700 rounded-full flex items-center w-fit" title={`Backup running: ${repository.in_use_by.join(', ')}`}>
+                        <Loader2 className="w-3 h-3 mr-1 animate-spin" />
+                        Backup running
+                      </span>
+                    </div>
+                  )}
                   {repository.is_locked && (
                     <div className="hidden md:block mr-4">
                       <span className="text-xs px-2 py-1 bg-red-100 text-red-700 rounded-full flex items-center w-fit">
@@ -587,11 +595,11 @@ const Repositories: React.FC = () => {
                           {repository.archive_count === null && (
                             <button
                               onClick={(e) => { e.stopPropagation(); handleLoadStats(repo); }}
-                              disabled={loadingStats.has(repo.path) || isCheckingStatus}
+                              disabled={loadingStats.has(repo.path) || isCheckingStatus || repository.stats_pending}
                               className="flex items-center gap-1.5 px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 hover:border-blue-300 rounded transition-colors disabled:opacity-50"
                               title="Load stats from repository"
                             >
-                              {loadingStats.has(repo.path) || isCheckingStatus ? (
+                              {loadingStats.has(repo.path) || isCheckingStatus || repository.stats_pending ? (
                                 <>
                                   <Loader2 className="w-3 h-3 animate-spin" />
                                   <span>Loading...</span>
@@ -755,7 +763,7 @@ const Repositories: React.FC = () => {
                 isAdmin={user?.is_admin}
                 isChecking={checkingRepoId === repository.id}
                 isCompacting={compactRepositoryMutation.isLoading}
-                isLoadingStats={loadingStats.has(repository.path) || isCheckingStatus}
+                isLoadingStats={loadingStats.has(repository.path) || isCheckingStatus || repository.stats_pending}
                 isBreakingLock={breakingLockRepoId === repository.id}
                 checkResult={checkResults[repository.path] || null}
                 onDismissCheckResult={() => dismissCheckResult(repository.path)}

@@ -249,6 +249,15 @@ const RepositoryCard: React.FC<RepositoryCardProps> = ({
             </div>
           )}
 
+          {!!repository.in_use_by?.length && (
+            <div className="mt-2 p-3 bg-blue-50 border border-blue-200 rounded-lg flex items-start gap-2">
+              <Loader2 className="w-4 h-4 text-blue-600 animate-spin flex-shrink-0 mt-0.5" />
+              <p className="text-xs text-blue-800">
+                Backup running: {repository.in_use_by.join(', ')}. Archive count and size refresh when it finishes.
+              </p>
+            </div>
+          )}
+
           {/* Lock Warning */}
           {repository.is_locked && (
             <div className="mt-2 p-3 bg-red-50 border border-red-200 rounded-lg">

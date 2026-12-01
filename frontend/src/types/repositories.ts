@@ -32,6 +32,10 @@ export interface Repository {
   // Lock status (detected when querying borg)
   is_locked?: boolean | null;
   lock_error?: string | null;
+  // Set while borg is still reading a slow repository; the list refetches until it clears
+  stats_pending?: boolean;
+  // Names of running backups that write to this repository
+  in_use_by?: string[];
   // SSH/SFTP/Hetzner connection metadata (returned by /api/repositories/list)
   host?: string;
   port?: number;

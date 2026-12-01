@@ -1,57 +1,9 @@
 const express = require('express');
 const router = express.Router();
 const { authenticateToken, requireAdmin } = require('../../middleware/auth');
-const passwordManager = require('../../services/password-manager');
 const configParser = require('../../services/config-parser');
-const { getBorgCommand } = require('../../services/borg-version-detector');
-
-/**
- * Detect if a borg error indicates a locked repository
- * @param {string} stderr - stderr output from borg command
- * @param {number} exitCode - exit code from borg command
- * @returns {boolean}
- */
-function isLockError(stderr, exitCode) {
-    // Note: exit code 105 in borgmatic 2.x is a PERMISSION warning (files
-    // borg cannot read), NOT a lock error. Do not treat it as a lock.
-    
-    // Check if this is a permission error, not a lock error
-    // Permission errors can trigger "Failed to create/acquire the lock" messages
-    // but the root cause is permissions, not an actual lock
-    if (stderr) {
-        const lowerStderr = stderr.toLowerCase();
-        if (lowerStderr.includes('permission denied') || 
-            lowerStderr.includes('errno 13') ||
-            lowerStderr.includes('eacces')) {
-            // This is a permission error, not a lock error
-            return false;
-        }
-    }
-    
-    // Also check stderr for lock-related messages
-    const lockPatterns = [
-        'Failed to create/acquire the lock',
-        'Lock held by',
-        'Repository is already locked',
-        'LockError',
-        'LockTimeout',
-        'LockFailed',
-        'lock.exclusive',
-        'Another instance is already running',
-        'lock timed out',
-        'waiting for lock',
-        'Could not acquire lock'
-    ];
-    
-    if (stderr) {
-        const lowerStderr = stderr.toLowerCase();
-        for (const pattern of lockPatterns) {
-            if (lowerStderr.includes(pattern.toLowerCase())) return true;
-        }
-    }
-    
-    return false;
-}
+const { getLocalRepoStats } = require('../../services/local-repo-stats');
+const backupExecutor = require('../../services/backup-executor');
 
 /**
  * Decide whether a repository is "remote" (lives over the network) so we can
@@ -100,11 +52,7 @@ router.get('/', authenticateToken, requireAdmin, async (req, res) => {
 
         // Enrich repositories with actual borg info (encryption, archive count, etc.)
         const enrichedRepos = await Promise.all(repositories.map(async (repo, index) => {
-            let actualEncryption = repo.encryption || 'none';
-            let archiveCount = 0;
-            let totalSize = null;
-            let isLocked = false;
-            let lockError = null;
+            const actualEncryption = repo.encryption || 'none';
 
             // Skip borg info/list for remote repositories.
             //
@@ -164,163 +112,14 @@ router.get('/', authenticateToken, requireAdmin, async (req, res) => {
                 };
             }
 
-            // Try to get actual encryption from borg info (LOCAL repos only)
-            try {
-                console.log(`🔍 [Repos] Getting borg info for: ${repo.path}`);
-
-                // Get passphrase for this repository
-                let passphrase = null;
-                try {
-                    passphrase = await passwordManager.getRepositoryPassphrase(repo.path);
-                    if (passphrase) {
-                        console.log(`🔑 [Repos] Found passphrase for: ${repo.path}`);
-                    } else {
-                        console.log(`⚠️  [Repos] No passphrase found for: ${repo.path}`);
-                    }
-                } catch (err) {
-                    console.warn(`⚠️  [Repos] Error getting passphrase:`, err.message);
-                }
-
-                // Use borg info directly (doesn't require config files)
-                const env = { ...process.env };
-                if (passphrase) {
-                    env.BORG_PASSPHRASE = passphrase;
-                }
-
-                // Use execa instead of exec to prevent command injection
-                const { execa } = require('execa');
-                // Use version-appropriate command
-                const borgVersion = repo.borg_version || '1.x'; // Default to 1.x for existing repos
-
-                // Local repos: short timeout (we already returned early for remotes)
-                const timeout = 10000;
-                
-                // Use --lock-wait=1 to fail quickly if there's a lock
-                const { command, args } = getBorgCommand(borgVersion, 'info', {
-                    repoPath: repo.path,
-                    extraArgs: ['--json', '--lock-wait=1'],
-                    remotePath: repo.hetzner_borg_version, // For Hetzner Storage Boxes
-                });
-
-                console.log(`📊 [Repos] Listing archives using Borg ${borgVersion} (${command}), timeout=${timeout}ms...`);
-
-                try {
-                    const result = await execa(command, args, {
-                        env,
-                        timeout,
-                        reject: false // Don't throw on non-zero exit
-                    });
-
-                    const { stdout, stderr, exitCode } = result;
-
-                    // Check for lock errors
-                    if (isLockError(stderr, exitCode)) {
-                        isLocked = true;
-                        lockError = stderr || `Repository is locked (exit code ${exitCode})`;
-                        console.warn(`🔒 [Repos] Repository is LOCKED: ${repo.path}`);
-                    } else if (exitCode === 0) {
-                        console.log(`📊 [Repos] Borg info SUCCESS for ${repo.path}`);
-                    }
-
-                    if (stderr && !stderr.includes('Warning') && !isLocked) {
-                        console.warn('Borg stderr:', stderr);
-                    }
-
-                    // Only parse JSON if stdout exists and is not empty
-                    if (stdout && stdout.trim()) {
-                        try {
-                            const info = JSON.parse(stdout);
-                            console.log(`📦 [Repos] Parsed borg info:`, JSON.stringify(info, null, 2).substring(0, 200));
-
-                            // Borg info returns repository object with encryption info
-                            if (info.encryption && info.encryption.mode) {
-                                actualEncryption = info.encryption.mode;
-                                console.log(`🔐 [Repos] Detected encryption: ${actualEncryption}`);
-                            } else {
-                                console.log(`⚠️  [Repos] No encryption info in borg output`);
-                            }
-
-                            // Extract total size from cache stats (Borg 2.x) or repository info
-                            // Borg 2.x: info.cache.stats.unique_size or info.cache.stats.total_size
-                            // Borg 1.x: info.cache.stats.unique_csize
-                            const cacheStats = info.cache?.stats;
-                            if (cacheStats) {
-                                // unique_size is the deduplicated size (actual disk usage)
-                                const sizeBytes = cacheStats.unique_size || cacheStats.unique_csize || 0;
-                                if (sizeBytes > 0) {
-                                    // Format bytes to human readable
-                                    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-                                    let size = sizeBytes;
-                                    let unitIndex = 0;
-                                    while (size >= 1024 && unitIndex < units.length - 1) {
-                                        size /= 1024;
-                                        unitIndex++;
-                                    }
-                                    totalSize = `${size.toFixed(2)} ${units[unitIndex]}`;
-                                    console.log(`📏 [Repos] Total size for ${repo.path}: ${totalSize}`);
-                                }
-                            }
-
-                            // Note: borg info doesn't include archive count, we need borg list for that
-                            // (handled separately below)
-                        } catch (parseError) {
-                            console.error(`❌ [Repos] Failed to parse borg info JSON:`, parseError.message);
-                        }
-                    } else if (!isLocked) {
-                        console.warn(`⚠️  [Repos] Borg info returned empty output for ${repo.path}`);
-                    }
-                } catch (infoError) {
-                    // Check if this is a lock error
-                    if (isLockError(infoError.stderr, infoError.exitCode)) {
-                        isLocked = true;
-                        lockError = infoError.stderr || infoError.message;
-                        console.warn(`🔒 [Repos] Repository is LOCKED: ${repo.path}`);
-                    } else {
-                        console.error(`❌ [Repos] Borg info failed for ${repo.path}:`, infoError.message);
-                        if (infoError.stderr) {
-                            console.error(`❌ [Repos] Stderr:`, infoError.stderr);
-                        }
-                    }
-                }
-
-                // Get archive count using borg list --json (skip if repo is locked)
-                if (!isLocked) {
-                    try {
-                        const listCmd = getBorgCommand(borgVersion, 'list', {
-                            repoPath: repo.path,
-                            extraArgs: ['--json', '--lock-wait=1'],
-                            remotePath: repo.hetzner_borg_version, // For Hetzner Storage Boxes
-                        });
-                        const listResult = await execa(listCmd.command, listCmd.args, {
-                            env,
-                            timeout: 15000, // local-only path; remote repos returned early
-                            reject: false
-                        });
-                        
-                        // Check for lock errors on list command too
-                        if (isLockError(listResult.stderr, listResult.exitCode)) {
-                            isLocked = true;
-                            lockError = listResult.stderr || `Repository is locked (exit code ${listResult.exitCode})`;
-                            console.warn(`🔒 [Repos] Repository is LOCKED (detected on list): ${repo.path}`);
-                        } else if (listResult.stdout && listResult.stdout.trim()) {
-                            const listInfo = JSON.parse(listResult.stdout);
-                            if (Array.isArray(listInfo.archives)) {
-                                archiveCount = listInfo.archives.length;
-                                console.log(`📦 [Repos] Archive count for ${repo.path}: ${archiveCount}`);
-                            }
-                        }
-                    } catch (listError) {
-                        if (isLockError(listError.stderr, listError.exitCode)) {
-                            isLocked = true;
-                            lockError = listError.stderr || listError.message;
-                        } else {
-                            console.warn(`⚠️  [Repos] Could not get archive count for ${repo.path}:`, listError.message);
-                        }
-                    }
-                }
-            } catch (infoError) {
-                // If we can't get borg info, use the stored encryption
-                console.error(`❌ [Repos] Exception getting borg info for ${repo.path}:`, infoError.message);
+            const inUseBy = backupExecutor.getSiblingBackupsUsingRepo(null, repo.path);
+            let stats;
+            if (inUseBy.length > 0) {
+                // A running backup holds the repository lock; probing would
+                // only report that lock as if it were stale.
+                stats = { archive_count: null, total_size: null, is_locked: false, lock_error: null, stats_pending: false };
+            } else {
+                stats = await getLocalRepoStats(repo);
             }
 
             // Use discovered name if available, otherwise fall back to existing logic
@@ -346,13 +145,14 @@ router.get('/', authenticateToken, requireAdmin, async (req, res) => {
                 s3_bucket: repo.s3_bucket,
                 s3_path: repo.s3_path,
                 s3_region: repo.s3_region,
-                encryption: actualEncryption,
+                encryption: stats.encryption || actualEncryption,
                 compression: repo.compression || 'lz4',
                 // Borg version info
                 borg_version: repo.borg_version || '1.x',  // Default to 1.x for existing repos without version stored
+                hetzner_borg_version: repo.hetzner_borg_version,
                 last_backup: null,
-                total_size: totalSize,
-                archive_count: archiveCount,
+                total_size: stats.total_size,
+                archive_count: stats.archive_count,
                 is_active: repo.is_active || false,
                 isUsed: repo.isUsed,
                 usedInBackups: repo.usedInBackups,
@@ -360,8 +160,10 @@ router.get('/', authenticateToken, requireAdmin, async (req, res) => {
                 updated_at: null,
                 isDiscovered: repo.isDiscovered || false,
                 // Lock status
-                is_locked: isLocked,
-                lock_error: lockError
+                is_locked: stats.is_locked,
+                lock_error: stats.lock_error,
+                stats_pending: stats.stats_pending,
+                in_use_by: inUseBy
             };
         }));
 

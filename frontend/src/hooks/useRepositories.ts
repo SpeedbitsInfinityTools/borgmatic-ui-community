@@ -16,6 +16,8 @@ export const useRepositories = () => {
   const full = useQuery({
     queryKey: ['config-parser-repositories'],
     queryFn: () => repositoriesAPI.getRepositories().then(res => res.data),
+    refetchInterval: (data: any) =>
+      data?.data?.repositories?.some((r: any) => r.stats_pending || r.in_use_by?.length) ? 5000 : false,
   });
 
   const fastRepos: any[] = fast.data?.data?.repositories || [];
