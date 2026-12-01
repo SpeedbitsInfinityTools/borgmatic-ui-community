@@ -658,6 +658,15 @@ router.post('/break-lock', authenticateToken, requireAdmin, async (req, res) => 
             });
         }
 
+        const backupExecutor = require('../services/backup-executor');
+        const running = backupExecutor.getSiblingBackupsUsingRepo(null, repositoryPath);
+        if (running.length > 0) {
+            return res.status(409).json({
+                success: false,
+                message: `Not breaking the lock: backup "${running.join('", "')}" is running on this repository right now. Wait for it to finish.`,
+            });
+        }
+
         const result = await borgmaticCLI.breakLock(repositoryPath);
 
         if (result.success) {
@@ -670,7 +679,7 @@ router.post('/break-lock', authenticateToken, requireAdmin, async (req, res) => 
         } else {
             res.status(500).json({
                 success: false,
-                message: 'Failed to break repository locks',
+                message: `Failed to break repository lock: ${result.error}`,
                 error: result.error,
                 stderr: result.stderr
             });

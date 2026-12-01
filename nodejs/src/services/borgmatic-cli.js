@@ -790,16 +790,58 @@ class BorgmaticCLI {
      */
 
     /**
-     * Break repository locks
-     * borgmatic break-lock --repository /path/to/repo
+     * Break repository and cache locks with borg itself.
+     *
+     * Not via `borgmatic break-lock`: that parses every file in the default
+     * config dir (which also holds non-borgmatic job files, so it aborts) and
+     * only accepts repositories referenced by some backup job.
+     *
+     * @param {string} repositoryPath
+     * @param {object} [options]
+     * @param {object} [options.env]     — prepared env (passphrase/BORG_RSH); built from stored credentials when omitted
+     * @param {number} [options.timeout]
      */
     async breakLock(repositoryPath, options = {}) {
-        const args = [
-            'break-lock',
-            '--repository', repositoryPath
-        ];
+        const configParser = require('./config-parser');
+        const allRepos = await configParser.getAllRepositoriesWithUsage().catch(() => []);
+        const repo = allRepos.find((r) => r.path === repositoryPath);
 
-        return await this.executeCommand(args, options);
+        let env = options.env;
+        if (!env) {
+            env = { ...process.env };
+            try {
+                const passwordManager = require('./password-manager');
+                const passphrase = await passwordManager.getRepositoryPassphrase(repositoryPath);
+                if (passphrase) env.BORG_PASSPHRASE = passphrase;
+            } catch {
+                // break-lock does not need the key; the passphrase is only a courtesy
+            }
+            const { configureBorgSshEnv } = require('./borg-ssh-env');
+            await configureBorgSshEnv(env, repositoryPath, 'Break Lock');
+        }
+
+        const { command, args } = getBorgCommand(repo?.borg_version || '1.x', 'break-lock', {
+            repoPath: repositoryPath,
+            remotePath: repo?.hetzner_borg_version,
+        });
+
+        console.log(`Executing: ${command} ${args.join(' ')}`);
+        const result = await execa(command, args, {
+            env,
+            timeout: options.timeout || 60000,
+            reject: false,
+        });
+
+        const stderr = (result.stderr || '').trim();
+        if (result.exitCode === 0) {
+            return { success: true, stdout: (result.stdout || '').trim(), stderr };
+        }
+        return {
+            success: false,
+            stdout: (result.stdout || '').trim(),
+            stderr,
+            error: result.timedOut ? 'borg break-lock timed out' : (stderr || `borg exited with code ${result.exitCode}`),
+        };
     }
 
     /**
@@ -1421,15 +1463,6 @@ class BorgmaticCLI {
      */
     async changeRepositoryKeyPassphrase(repositoryPath, options = {}) {
         const args = ['key', 'change-passphrase', '--repository', repositoryPath];
-        return await this.executeCommand(args, options);
-    }
-
-    /**
-     * Break repository lock
-     * borgmatic break-lock --repository /path/to/repo
-     */
-    async breakRepositoryLock(repositoryPath, options = {}) {
-        const args = ['break-lock', '--repository', repositoryPath];
         return await this.executeCommand(args, options);
     }
 

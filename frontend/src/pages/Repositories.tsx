@@ -40,6 +40,7 @@ import {
 } from '../components/repositories';
 import { CheckResult } from '../components/repositories/RepositoryCard';
 import PassphraseVerifyModal from '../components/repositories/PassphraseVerifyModal';
+import ConfirmModal from '../components/ConfirmModal';
 import { inferRepositoryType } from '../utils/repositoryUtils';
 
 const STORAGE_TYPE_CONFIG: Record<string, { label: string; icon: React.ReactNode; className: string }> = {
@@ -127,6 +128,7 @@ const Repositories: React.FC = () => {
 
   // Break lock state - tracks which repo is being unlocked
   const [breakingLockRepoId, setBreakingLockRepoId] = useState<string | number | null>(null);
+  const [lockConfirmRepo, setLockConfirmRepo] = useState<Repository | null>(null);
 
   // Toggle expanded state for repository in list view
   const toggleRepoExpanded = (repoPath: string) => {
@@ -142,7 +144,7 @@ const Repositories: React.FC = () => {
   };
 
   // Use extracted hooks
-  const { repositories, isLoading } = useRepositories();
+  const { repositories, isLoading, isCheckingStatus } = useRepositories();
   const sshKeysData = useSSHKeys();
 
   const {
@@ -307,28 +309,29 @@ const Repositories: React.FC = () => {
     }
   };
 
-  // Break repository lock handler
-  const handleBreakLock = async (repository: Repository) => {
-    const confirmMsg = `Are you sure you want to break the lock on "${repository.name}"?\n\nOnly do this if you're certain no backup is currently running. Breaking an active lock can corrupt the repository.`;
-    
-    if (!window.confirm(confirmMsg)) {
-      return;
-    }
+  const handleBreakLock = (repository: Repository) => {
+    setLockConfirmRepo(repository);
+  };
+
+  const confirmBreakLock = async () => {
+    const repository = lockConfirmRepo;
+    if (!repository) return;
 
     setBreakingLockRepoId(repository.id);
-    
+
     try {
       const response = await repositoriesAPI.breakLock(repository.path);
       if (response.data.success) {
-        toast.success('Repository lock broken successfully');
-        // Refetch repositories to update lock status
+        toast.success(`Lock on "${repository.name}" removed`);
+        setLockConfirmRepo(null);
         await queryClient.invalidateQueries({ queryKey: ['config-parser-repositories'] });
       } else {
         toast.error(response.data.message || 'Failed to break lock');
       }
     } catch (error: any) {
       console.error('Failed to break lock:', error);
-      const rawError = error.response?.data?.detail || 'Failed to break repository lock';
+      const data = error.response?.data;
+      const rawError = data?.message || data?.detail || 'Failed to break repository lock';
       toast.error(extractErrorMessage(rawError));
     } finally {
       setBreakingLockRepoId(null);
@@ -584,11 +587,11 @@ const Repositories: React.FC = () => {
                           {repository.archive_count === null && (
                             <button
                               onClick={(e) => { e.stopPropagation(); handleLoadStats(repo); }}
-                              disabled={loadingStats.has(repo.path)}
+                              disabled={loadingStats.has(repo.path) || isCheckingStatus}
                               className="flex items-center gap-1.5 px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 hover:border-blue-300 rounded transition-colors disabled:opacity-50"
                               title="Load stats from repository"
                             >
-                              {loadingStats.has(repo.path) ? (
+                              {loadingStats.has(repo.path) || isCheckingStatus ? (
                                 <>
                                   <Loader2 className="w-3 h-3 animate-spin" />
                                   <span>Loading...</span>
@@ -752,7 +755,7 @@ const Repositories: React.FC = () => {
                 isAdmin={user?.is_admin}
                 isChecking={checkingRepoId === repository.id}
                 isCompacting={compactRepositoryMutation.isLoading}
-                isLoadingStats={loadingStats.has(repository.path)}
+                isLoadingStats={loadingStats.has(repository.path) || isCheckingStatus}
                 isBreakingLock={breakingLockRepoId === repository.id}
                 checkResult={checkResults[repository.path] || null}
                 onDismissCheckResult={() => dismissCheckResult(repository.path)}
@@ -792,6 +795,30 @@ const Repositories: React.FC = () => {
         onCancel={cancelDeleteRepository}
         isLoading={deleteRepositoryMutation.isLoading}
       />
+
+      <ConfirmModal
+        open={!!lockConfirmRepo}
+        title="Break repository lock?"
+        confirmLabel="Break Lock"
+        busyLabel="Breaking lock..."
+        icon={<Unlock className="h-6 w-6 text-red-600" />}
+        isLoading={!!lockConfirmRepo && breakingLockRepoId === lockConfirmRepo.id}
+        onConfirm={confirmBreakLock}
+        onCancel={() => setLockConfirmRepo(null)}
+      >
+        <p>
+          Remove the lock on <span className="font-semibold text-gray-900">"{lockConfirmRepo?.name}"</span>?
+        </p>
+        <p>
+          A lock is left behind when a backup was interrupted (disk full, restart, update). While it
+          exists, every backup to this repository fails.
+        </p>
+        <p className="p-3 bg-yellow-50 border border-yellow-200 rounded text-yellow-800">
+          Only continue if no backup is writing to this repository — including from another server.
+          Breaking the lock of a running backup can corrupt the repository. Backups of this
+          installation are checked automatically.
+        </p>
+      </ConfirmModal>
 
       {/* View Repository Modal */}
       <ViewRepositoryModal

@@ -7,14 +7,31 @@ import { MountTestResult } from '../types/repositories';
  * Hook for fetching repositories
  */
 export const useRepositories = () => {
-  const { data: repositoriesData, isLoading } = useQuery({
+  // The full list runs borg against every local repository and only answers
+  // once the slowest one has; the config-only list renders the page meanwhile.
+  const fast = useQuery({
+    queryKey: ['config-parser-repositories', 'fast'],
+    queryFn: () => repositoriesAPI.getRepositoriesFast().then(res => res.data),
+  });
+  const full = useQuery({
     queryKey: ['config-parser-repositories'],
-    // Use full list so health/lock status is available in repository management UI.
     queryFn: () => repositoriesAPI.getRepositories().then(res => res.data),
   });
 
-  const repositories = repositoriesData?.data?.repositories || [];
-  return { repositories, isLoading };
+  const fastRepos: any[] = fast.data?.data?.repositories || [];
+  const fullRepos: any[] | undefined = full.data?.data?.repositories;
+
+  let repositories = fastRepos;
+  if (fullRepos) {
+    const fastByPath = new Map(fastRepos.map((r) => [r.path, r]));
+    repositories = fullRepos.map((r) => ({ ...fastByPath.get(r.path), ...r }));
+  }
+
+  return {
+    repositories,
+    isLoading: !fast.data && !fullRepos && (fast.isLoading || full.isLoading),
+    isCheckingStatus: !fullRepos && full.isLoading,
+  };
 };
 
 /**
